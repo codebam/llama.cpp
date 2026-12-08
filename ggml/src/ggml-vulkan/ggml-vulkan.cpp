@@ -9661,21 +9661,6 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         }
     }
 
-    if (N <= 8 && gqa_group > 1 &&
-        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_group, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
-        // Retuning can shrink the tile to fit in shared memory.
-        if (gqa_group <= tuning_params.block_rows) {
-            gqa_ratio = gqa_group;
-            N = gqa_ratio;
-            workgroups_y /= gqa_ratio;
-        }
-    }
-
-    if (gqa_ratio == 1) {
-        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
-    }
-
     float scale         = 1.0f;
     float max_bias      = 0.0f;
     float logit_softcap = 0.0f;
@@ -9692,6 +9677,32 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
     static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
+    // Allow GQA-grouped sparse prefill (one token x gqa_group heads per WG) when sparsity is high enough
+    // that dense Br-tiled attention would waste most work on masked-out KV blocks.
+    const int64_t sparse_prefill_min_ratio = tuning_params.path == FA_COOPMAT2 ? 8 : (kv_f16 ? 4 : 16);
+    const uint64_t sparse_prefill_idx_sz = n_kv_max > 0 ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3 : 0;
+    const bool sparse_prefill = N > 8 && !kv_rows && !disable_sparse && n_kv_max > 0 && mask &&
+                                max_bias == 0.0f && logit_softcap == 0.0f &&
+                                nem0 == KV &&
+                                (int64_t)KV >= std::max<int64_t>(4096, sparse_prefill_min_ratio * (int64_t)n_kv_max) &&
+                                sparse_prefill_idx_sz <= ctx->device->properties.limits.maxStorageBufferRange &&
+                                sparse_prefill_idx_sz <= ctx->device->max_buffer_size;
+
+    if ((N <= 8 || sparse_prefill) && gqa_group > 1 &&
+        qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, gqa_group, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+        // Retuning can shrink the tile to fit in shared memory.
+        if (gqa_group <= tuning_params.block_rows) {
+            gqa_ratio = gqa_group;
+            N = gqa_ratio;
+            workgroups_y /= gqa_ratio;
+        }
+    }
+
+    if (gqa_ratio == 1) {
+        tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, N, KV, nek2, k_type_eff, v_type_eff, f32acc, qk_ratio, use_kv_rows);
+    }
+
     // cm2 dense is fast, so it needs a larger reduction to win.
     // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
     const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : 16);
@@ -13522,9 +13533,12 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
+    // tournament path is faster for small k; for large k over wide rows (e.g. QSA k=512 over 8k+ pools),
+    // the tournament only halves per pass (4-6+ VRAM passes), while single-pass radix-select runs in one launch.
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    const bool use_radix_large_k = ctx->device->pipeline_topk_radix_f32 != nullptr &&
+                                   k >= 256 && ncols >= 4 * k;
+    if (use_radix_large_k || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
