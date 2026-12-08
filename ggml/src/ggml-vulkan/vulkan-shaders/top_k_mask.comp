@@ -41,6 +41,7 @@ layout(binding = 3, std430) readonly buffer B { int data_b[]; };
 layout(binding = 4, std430) readonly buffer E { int data_e[]; };
 // coherent: the fill and the copy of a cell can come from different invocations
 layout(binding = 5, std430) coherent writeonly buffer D { MASK_TYPE data_d[]; };
+layout(binding = 5, std430) coherent writeonly buffer D4 { uvec4 data_d4[]; };
 
 void keep(const int c, const uint m_row, const uint d_row) {
     if (c >= 0 && uint(c) < n_kv) {
@@ -64,8 +65,26 @@ void main() {
     const uint m_row = m_offset + (i1 % m1)*nbm1 + (i2 % m2)*nbm2 + (i3 % m3)*nbm3;
     const uint d_row = d_offset + i1*nbd1 + i2*nbd2 + i3*nbd3;
 
-    for (uint i = tid; i < n_kv; i += BLOCK_SIZE) {
-        data_d[d_row + i] = MASK_TYPE(ninf);
+    const bool is_f16 = (ninf <= 0xFFFFu);
+    if (is_f16 && (d_row & 7u) == 0u && (n_kv & 7u) == 0u) {
+        const uint  ninf32 = (ninf & 0xFFFFu) | (ninf << 16);
+        const uvec4 ninf4  = uvec4(ninf32);
+        const uint  d4_row = d_row >> 3;
+        const uint  n4     = n_kv >> 3;
+        for (uint i = tid; i < n4; i += BLOCK_SIZE) {
+            data_d4[d4_row + i] = ninf4;
+        }
+    } else if (!is_f16 && (d_row & 3u) == 0u && (n_kv & 3u) == 0u) {
+        const uvec4 ninf4  = uvec4(ninf);
+        const uint  d4_row = d_row >> 2;
+        const uint  n4     = n_kv >> 2;
+        for (uint i = tid; i < n4; i += BLOCK_SIZE) {
+            data_d4[d4_row + i] = ninf4;
+        }
+    } else {
+        for (uint i = tid; i < n_kv; i += BLOCK_SIZE) {
+            data_d[d_row + i] = MASK_TYPE(ninf);
+        }
     }
 
     controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer, gl_SemanticsAcquireRelease);
