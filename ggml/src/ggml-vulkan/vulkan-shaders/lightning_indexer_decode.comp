@@ -1,0 +1,179 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+#define BINDING_IDX_K 0u
+
+#include "types.glsl"
+#include "fa_types.glsl"
+#define FaTypeV GGML_TYPE_F32
+
+layout(constant_id = 0) const uint FaTypeK = GGML_TYPE_F32;
+layout(constant_id = 1) const uint FaBlockBytesK = 4;
+
+#include "flash_attn_dequant.glsl"
+
+// Decode-specialized lightning indexer (n_tokens <= 4):
+// One workgroup scores BK=256 keys for a single token t = gl_WorkGroupID.y.
+// All 256 threads are active on distinct keys; Q heads are staged once in LDS
+// and each key is streamed directly into registers with zero k_tile LDS traffic.
+#define HEAD_SIZE 128
+#define WG_SIZE   256
+#define BK        256
+#define HEAD_TILE 16
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBuf { float q[]; };
+layout(binding = 1) readonly buffer KBufF16 { float16_t k_f16[]; };
+layout(binding = 1) readonly buffer KBufF32 { float k_f32[]; };
+layout(binding = 1) readonly buffer KBufBF16 { uint16_t k_bf16[]; };
+layout(binding = 2) readonly buffer WBuf { float weights[]; };
+layout(binding = 3) readonly buffer MBuf { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+shared f16vec4 q_sh[HEAD_TILE][HEAD_SIZE / 4];
+shared float   w_sh[HEAD_TILE];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ik  = gl_WorkGroupID.x * BK + tid;
+    const uint t   = gl_WorkGroupID.y;
+    const uint s   = gl_WorkGroupID.z;
+
+    if (fa_type_needs_shmem(FaTypeK)) {
+        init_iq_shmem(gl_WorkGroupSize);
+    }
+
+    const uint k_block_elems = fa_block_elems(FaTypeK);
+    const uint k_elem_bytes  = FaBlockBytesK / k_block_elems;
+    const bool valid_k       = (ik < n_kv);
+    const uint k_offset      = valid_k ? (ik * k_nb2 + s * k_nb3) : 0u;
+    const uint k_elem_base   = k_offset / k_elem_bytes;
+    const uint k_block_base  = k_offset / FaBlockBytesK;
+
+    float total_score = 0.0;
+
+    if (n_heads == 4u) {
+        // Fast path for Qwen4 (n_heads == 4): single LDS load, single barrier, 4 FP32 accumulators.
+        if (tid < 4u * (HEAD_SIZE / 4u)) {
+            const uint h  = tid / (HEAD_SIZE / 4u);
+            const uint c4 = tid % (HEAD_SIZE / 4u);
+            const uint qb = h * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4u;
+            q_sh[h][c4]   = f16vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]);
+        }
+        if (tid < 4u) {
+            w_sh[tid] = weights[tid + t * w_nb1 + s * w_nb3];
+        }
+        barrier();
+
+        if (!valid_k) {
+            return;
+        }
+
+        float qk0 = 0.0;
+        float qk1 = 0.0;
+        float qk2 = 0.0;
+        float qk3 = 0.0;
+
+        [[unroll]] for (uint c4 = 0u; c4 < HEAD_SIZE / 4u; ++c4) {
+            vec4 v;
+            if (FaTypeK == GGML_TYPE_F16) {
+                const uint e = k_elem_base + c4 * 4u;
+                v = vec4(k_f16[e], k_f16[e + 1u], k_f16[e + 2u], k_f16[e + 3u]);
+            } else if (FaTypeK == GGML_TYPE_F32) {
+                const uint e = k_elem_base + c4 * 4u;
+                v = vec4(k_f32[e], k_f32[e + 1u], k_f32[e + 2u], k_f32[e + 3u]);
+            } else if (FaTypeK == GGML_TYPE_BF16) {
+                const uint e = k_elem_base + c4 * 4u;
+                v = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1u], k_bf16[e + 2u], k_bf16[e + 3u]));
+            } else {
+                v = dequantize4((c4 * 4u) / k_block_elems, (c4 * 4u) % k_block_elems, k_block_base, BINDING_IDX_K);
+            }
+            const f16vec4 kv = f16vec4(v);
+            qk0 += float(dot(kv, q_sh[0][c4]));
+            qk1 += float(dot(kv, q_sh[1][c4]));
+            qk2 += float(dot(kv, q_sh[2][c4]));
+            qk3 += float(dot(kv, q_sh[3][c4]));
+        }
+
+        total_score =
+            max(qk0, 0.0) * w_sh[0] +
+            max(qk1, 0.0) * w_sh[1] +
+            max(qk2, 0.0) * w_sh[2] +
+            max(qk3, 0.0) * w_sh[3];
+    } else {
+        for (uint h0 = 0u; h0 < n_heads; h0 += HEAD_TILE) {
+            const uint nh = min(HEAD_TILE, n_heads - h0);
+
+            for (uint i = tid; i < nh * (HEAD_SIZE / 4u); i += WG_SIZE) {
+                const uint hl = i / (HEAD_SIZE / 4u);
+                const uint c4 = i % (HEAD_SIZE / 4u);
+                const uint qb = (h0 + hl) * q_nb1 + t * q_nb2 + s * q_nb3 + c4 * 4u;
+                q_sh[hl][c4]  = f16vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]);
+            }
+            if (tid < nh) {
+                w_sh[tid] = weights[(h0 + tid) + t * w_nb1 + s * w_nb3];
+            }
+            barrier();
+
+            if (valid_k) {
+                float qk[HEAD_TILE];
+                [[unroll]] for (uint hl = 0u; hl < HEAD_TILE; ++hl) {
+                    qk[hl] = 0.0;
+                }
+
+                [[unroll]] for (uint c4 = 0u; c4 < HEAD_SIZE / 4u; ++c4) {
+                    vec4 v;
+                    if (FaTypeK == GGML_TYPE_F16) {
+                        const uint e = k_elem_base + c4 * 4u;
+                        v = vec4(k_f16[e], k_f16[e + 1u], k_f16[e + 2u], k_f16[e + 3u]);
+                    } else if (FaTypeK == GGML_TYPE_F32) {
+                        const uint e = k_elem_base + c4 * 4u;
+                        v = vec4(k_f32[e], k_f32[e + 1u], k_f32[e + 2u], k_f32[e + 3u]);
+                    } else if (FaTypeK == GGML_TYPE_BF16) {
+                        const uint e = k_elem_base + c4 * 4u;
+                        v = bf16_to_fp32(uvec4(k_bf16[e], k_bf16[e + 1u], k_bf16[e + 2u], k_bf16[e + 3u]));
+                    } else {
+                        v = dequantize4((c4 * 4u) / k_block_elems, (c4 * 4u) % k_block_elems, k_block_base, BINDING_IDX_K);
+                    }
+                    const f16vec4 kv = f16vec4(v);
+                    for (uint hl = 0u; hl < nh; ++hl) {
+                        qk[hl] += float(dot(kv, q_sh[hl][c4]));
+                    }
+                }
+
+                for (uint hl = 0u; hl < nh; ++hl) {
+                    total_score += max(qk[hl], 0.0) * w_sh[hl];
+                }
+            }
+            barrier();
+        }
+        if (!valid_k) {
+            return;
+        }
+    }
+
+    const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+    dst[ik + t * d_nb1 + s * d_nb3] = total_score + float(mask[mask_offset]);
+}
