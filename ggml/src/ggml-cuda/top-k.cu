@@ -292,6 +292,11 @@ static void top_k_radix_cuda(
 static void top_k_argsort_cuda(
         ggml_cuda_pool & pool,
         const float * src, int * dst, int ncols, int64_t nrows, int k, bool use_cub, cudaStream_t stream) {
+    if (!use_cub) {
+        argsort_f32_i32_cuda_bitonic(src, dst, ncols, nrows, GGML_SORT_ORDER_DESC, stream, k);
+        return;
+    }
+
     const int64_t chunk_nrows = ggml_cuda_chunk_nrows((size_t) ncols * sizeof(int), nrows);
 
     ggml_cuda_pool_alloc<int> tmp_alloc(pool, (size_t) ncols * chunk_nrows);
@@ -300,15 +305,11 @@ static void top_k_argsort_cuda(
     for (int64_t i = 0; i < nrows; i += chunk_nrows) {
         const int iter_nrows = std::min(chunk_nrows, nrows - i);
 
-        if (use_cub) {
 #ifdef GGML_CUDA_USE_CUB
-            argsort_f32_i32_cuda_cub(pool, src, tmp, ncols, iter_nrows, GGML_SORT_ORDER_DESC, stream);
+        argsort_f32_i32_cuda_cub(pool, src, tmp, ncols, iter_nrows, GGML_SORT_ORDER_DESC, stream);
 #else
-            GGML_ABORT("CUB is not available");
+        GGML_ABORT("CUB is not available");
 #endif // GGML_CUDA_USE_CUB
-        } else {
-            argsort_f32_i32_cuda_bitonic(src, tmp, ncols, iter_nrows, GGML_SORT_ORDER_DESC, stream);
-        }
         CUDA_CHECK(cudaMemcpy2DAsync(dst, k * sizeof(int), tmp, ncols * sizeof(int), k * sizeof(int), iter_nrows,
                                      cudaMemcpyDeviceToDevice, stream));
 
