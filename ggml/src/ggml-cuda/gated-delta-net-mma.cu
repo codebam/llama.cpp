@@ -78,7 +78,6 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
     tile_t       t;
     const bf16 * data = low ? m.lo : m.hi;
 #ifdef GGML_USE_HIP
-#ifdef AMD_MFMA_AVAILABLE
     if constexpr (!TRANS) {
 #pragma unroll
         for (int i = 0; i < tile_t::ne; ++i) {
@@ -91,18 +90,9 @@ __device__ __forceinline__ tile_t load(const matrix<R, C> & m, int row, int col,
             const int  r = row + tile_t::get_i(i), c = col + 2 * tile_t::get_j(i);
             const bf16 x = data[m.index(c, r)];
             const bf16 y = data[m.index(c + 1, r)];
-            t.x[i]       = __float22bfloat162_rn(make_float2(__bfloat162float(x), __bfloat162float(y)));
+            t.x[i]       = nv_bfloat162(x, y);
         }
     }
-#else
-#pragma unroll
-    for (int i = 0; i < tile_t::ne; ++i) {
-        const int  r = row + tile_t::get_i(i), c = col + 2 * tile_t::get_j(i);
-        const bf16 x = data[TRANS ? m.index(c, r) : m.index(r, c)];
-        const bf16 y = data[TRANS ? m.index(c + 1, r) : m.index(r, c + 1)];
-        t.x[i]       = __float22bfloat162_rn(make_float2(__bfloat162float(x), __bfloat162float(y)));
-    }
-#endif // AMD_MFMA_AVAILABLE
 #else
     const auto * packed = reinterpret_cast<const nv_bfloat162 *>(data);
     if constexpr (TRANS) {
